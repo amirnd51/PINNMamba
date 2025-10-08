@@ -5,9 +5,19 @@ import random
 from torch.optim import LBFGS,Adam
 from tqdm import tqdm
 import os
+import sys
 import argparse
 from util import *
 from model_dict import get_model
+
+# Add custom_dtypes to path
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
+try:
+    from custom_dtypes import with_precision, enable_full_precision_backward
+    CUSTOM_DTYPES_AVAILABLE = True
+except ImportError:
+    CUSTOM_DTYPES_AVAILABLE = False
+    print("Warning: custom_dtypes not found. Only float32/float64 precision available.")
 
 #torch.set_float32_matmul_precision('high')
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -23,10 +33,33 @@ num_step = 7
 seq_diff = int(1e-2/step_size)
 
 parser = argparse.ArgumentParser('Training Point Optimization')
-parser.add_argument('--model', type=str, default='pinn')
+parser.add_argument('--model', type=str, default='PINN')
 parser.add_argument('--device', type=str, default='cuda:0')
+parser.add_argument('--precision', type=str, default='fp128',
+                    choices=['float32', 'float64', 'fp128', 'fp256', 'fp512', 'fp1024', 'fp2048', 'fp4096'],
+                    help='Numerical precision level (fp128 recommended for PINNs)')
+parser.add_argument('--full-precision-backward', action='store_true',
+                    help='Enable full precision backward pass (gradients computed in same precision as forward)')
 args = parser.parse_args()
 device = args.device
+
+# Validate precision choice
+extended_precisions = ['fp128', 'fp256', 'fp512', 'fp1024', 'fp2048', 'fp4096']
+if args.precision in extended_precisions and not CUSTOM_DTYPES_AVAILABLE:
+    print(f"Error: {args.precision} requested but custom_dtypes not available. Falling back to float32.")
+    args.precision = 'float32'
+
+# Enable full precision backward if requested
+if args.full_precision_backward and args.precision in extended_precisions:
+    print(f"✅ Enabling full precision backward pass")
+    print(f"   Forward:  {args.precision}")
+    print(f"   Backward: {args.precision} (true extended precision gradients!)")
+    enable_full_precision_backward()
+elif args.precision in extended_precisions:
+    print(f"Using {args.precision} with float64 gradients (default)")
+    print(f"   Forward:  {args.precision}")
+    print(f"   Backward: float64")
+    print(f"   (Use --full-precision-backward for {args.precision} gradients)")
 
 res, b_left, b_right, b_upper, b_lower = get_data([0, 2 * np.pi], [0, 1], 101, 101)
 res_test, _, _, _, _ = get_data([0, 2 * np.pi], [0, 1], 101, 101)
@@ -40,14 +73,14 @@ if args.model == 'PINNsFormer' or args.model == 'PINNMamba':
     
 if args.model == 'PINNsFormer' or args.model == 'PINNMamba':
     res_test = make_time_sequence(res_test, num_step=num_step, step=step_size)
+# Select dtype based on precision setting
+tensor_dtype = torch.float64 if args.precision in extended_precisions + ['float64'] else torch.float32
 
-
-
-res = torch.tensor(res, dtype=torch.float32, requires_grad=True).to(device)
-b_left = torch.tensor(b_left, dtype=torch.float32, requires_grad=True).to(device)
-b_right = torch.tensor(b_right, dtype=torch.float32, requires_grad=True).to(device)
-b_upper = torch.tensor(b_upper, dtype=torch.float32, requires_grad=True).to(device)
-b_lower = torch.tensor(b_lower, dtype=torch.float32, requires_grad=True).to(device)
+res = torch.tensor(res, dtype=tensor_dtype, requires_grad=True).to(device)
+b_left = torch.tensor(b_left, dtype=tensor_dtype, requires_grad=True).to(device)
+b_right = torch.tensor(b_right, dtype=tensor_dtype, requires_grad=True).to(device)
+b_upper = torch.tensor(b_upper, dtype=tensor_dtype, requires_grad=True).to(device)
+b_lower = torch.tensor(b_lower, dtype=tensor_dtype, requires_grad=True).to(device)
 
 x_res, t_res = res[:, ..., 0:1], res[:, ..., 1:2]
 print(res[0,1:3])
@@ -84,7 +117,32 @@ else:
     model = get_model(args).Model(in_dim=2, hidden_dim=512, out_dim=1, num_layer=4).to(device)
     model.apply(init_weights)
 
+# Wrap model with custom precision if requested
+if args.precision in extended_precisions:
+    print(f"\n{'='*80}")
+    print(f"Wrapping model with {args.precision} precision for enhanced numerical stability")
+    # Convert model to float64 first (required for extended precision)
+    model = model.double()
+    model = with_precision(model, args.precision)
 
+    # Show precision details
+    component_map = {'fp128': 2, 'fp256': 4, 'fp512': 8, 'fp1024': 16, 'fp2048': 32, 'fp4096': 64}
+    n_components = component_map.get(args.precision, '?')
+
+    if args.full_precision_backward:
+        print(f"✅ Model configured with TRUE EXTENDED PRECISION:")
+        print(f"   Forward pass:  {args.precision} ({n_components} components)")
+        print(f"   Backward pass: {args.precision} ({n_components} components)")
+        print(f"   → All derivatives computed in extended precision!")
+    else:
+        print(f"Model configured with {args.precision}:")
+        print(f"   Forward pass:  {args.precision} ({n_components} components)")
+        print(f"   Backward pass: float64 (standard)")
+        print(f"   → Use --full-precision-backward for {args.precision} gradients")
+    print(f"{'='*80}\n")
+elif args.precision == 'float64':
+    model = model.double()
+    print("Using float64 precision")
 
 #optim = Adam(model.parameters(),lr=1e-4)
 optim = LBFGS(model.parameters(), line_search_fn='strong_wolfe', tolerance_grad = 1e-8, tolerance_change= 1e-10)
@@ -93,7 +151,7 @@ print(get_n_params(model))
 
 loss_track = []
 
-for i in tqdm(range(1000)):
+for i in tqdm(range(100)):
     def closure():
         pred_res = model(x_res, t_res)
         #print(pred_res)
@@ -102,16 +160,26 @@ for i in tqdm(range(1000)):
         pred_upper = model(x_upper, t_upper)
         pred_lower = model(x_lower, t_lower)
 
-        u_x = torch.autograd.grad(pred_res, x_res, grad_outputs=torch.ones_like(pred_res), retain_graph=True,   
+        # Helper to handle custom dtype conversion
+        def safe_to_float(tensor):
+            return tensor.to_float() if hasattr(tensor, 'to_float') else tensor
+
+        pred_res_float = safe_to_float(pred_res)
+        pred_left_float = safe_to_float(pred_left)
+        pred_right_float = safe_to_float(pred_right)
+        pred_upper_float = safe_to_float(pred_upper)
+        pred_lower_float = safe_to_float(pred_lower)
+
+        u_x = torch.autograd.grad(pred_res_float, x_res, grad_outputs=torch.ones_like(pred_res_float), retain_graph=True,
                                   create_graph=True)#[0]
-        u_t = torch.autograd.grad(pred_res, t_res, grad_outputs=torch.ones_like(pred_res), retain_graph=True,
+        u_t = torch.autograd.grad(pred_res_float, t_res, grad_outputs=torch.ones_like(pred_res_float), retain_graph=True,
                                   create_graph=True)#[0]
         #print(u_x)
 
         loss_res = torch.mean((u_t[0] + 50 * u_x[0]) ** 2)
-        loss_bc = torch.mean((pred_upper - pred_lower) ** 2)
-        loss_ic = torch.mean((pred_left[:,0] - torch.sin(x_left[:,0])) ** 2)
-        loss_seq = torch.mean((pred_res[101:10201,0:num_step-seq_diff,:]-pred_res[0:10100,seq_diff:num_step,:]) ** 2)
+        loss_bc = torch.mean((pred_upper_float - pred_lower_float) ** 2)
+        loss_ic = torch.mean((pred_left_float[:,0] - torch.sin(x_left[:,0])) ** 2)
+        loss_seq = torch.mean((pred_res_float[101:10201,0:num_step-seq_diff,:]-pred_res_float[0:10100,seq_diff:num_step,:]) ** 2)
 
         #loss_res_detach=loss_res.clone()
         #loss_res_detach.detach()
@@ -146,7 +214,7 @@ torch.save(model.state_dict(), f'./results/convection_{args.model}_{num_step}_{s
 # Visualize
 
 
-res_test = torch.tensor(res_test, dtype=torch.float32, requires_grad=True).to(device)
+res_test = torch.tensor(res_test, dtype=tensor_dtype, requires_grad=True).to(device)
 x_test, t_test = res_test[:, ..., 0:1], res_test[:, ..., 1:2]
 
 #print(t_test)
@@ -154,7 +222,10 @@ with torch.no_grad():
     pred = model(x_test, t_test)[:, 0:1]
     #print(pred.shape)
     #pred = model(x_test, t_test)[:, 0:1]
-    pred = pred.cpu().detach().numpy()
+    if hasattr(pred, 'to_float'):
+        pred = pred.to_float().cpu().detach().numpy()
+    else:
+        pred = pred.cpu().detach().numpy()
 
 #print(pred.shape) 
 pred = pred.reshape(101, 101)
