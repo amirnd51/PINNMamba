@@ -33,7 +33,7 @@ num_step = 7
 seq_diff = int(1e-2/step_size)
 
 parser = argparse.ArgumentParser('Training Point Optimization')
-parser.add_argument('--model', type=str, default='pinn')
+parser.add_argument('--model', type=str, default='PINN')
 parser.add_argument('--device', type=str, default='cuda:0')
 parser.add_argument('--precision', type=str, default='fp128',
                     choices=['float32', 'float64', 'fp128', 'fp256', 'fp512', 'fp1024', 'fp2048', 'fp4096'],

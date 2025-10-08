@@ -7,3 +7,7 @@ scikit-learn
 pykan
 sympy
 torch==2.1.1
+
+# Custom dtypes for extended precision (FP128, FP256, FP512)
+# Install from parent directory: pip install -e ../../
+# Or add parent directory to PYTHONPATH
